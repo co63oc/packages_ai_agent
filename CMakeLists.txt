@@ -57,6 +57,7 @@ if(CONFIG_EXAMPLES_AI_AGENT_VELA)
     src/tools/tool_control.c
     src/tools/tool_media.c
     src/tools/tool_proxyquickapp.c
+    src/tools/tool_smarthome.c
     src/tools/skill_loader.c
     src/tools/tool_guard.c
     src/tools/tool_amap.c

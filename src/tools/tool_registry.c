@@ -37,6 +37,7 @@
 #include "tools/tool_media.h"
 #include "tools/tool_proxyquickapp.h"
 #include "tools/tool_shell.h"
+#include "tools/tool_smarthome.h"
 #include "tools/tool_system.h"
 #include "tools/tool_vision.h"
 #include "tools/tool_camera.h"
@@ -496,6 +497,30 @@ int tool_registry_init(void)
     REGISTER_TOOL_NO_PARAMS("exit_quickapp",
         "Exit current QuickApp, return to home.",
         tool_exit_quickapp_execute);
+
+    /* Smart home tools — custom tools for natural-language home control */
+    REGISTER_TOOL(
+        "home_light_control",
+        "Control a smart light in a room. Actions: on, off, status. "
+        "brightness (0-100) and color (warm|cool|red|green|blue|white) "
+        "are optional with action=on. Rooms: living_room,bedroom,kitchen,"
+        "bathroom,study. If room is omitted, defaults to living_room.",
+        TOOL_SCHEMA_BEGIN()
+            TOOL_PARAM_STR("room", "Room name") ","
+            TOOL_PARAM_ENUM("action", "on, off, or status",
+                "\"on\",\"off\",\"status\"") ","
+            TOOL_PARAM_NUM("brightness", "Brightness 0-100 (action=on)") ","
+            TOOL_PARAM_STR("color", "warm|cool|red|green|blue|white")
+                TOOL_SCHEMA_END_REQUIRED("\"action\""),
+        tool_home_light_control_execute);
+
+    REGISTER_TOOL(
+        "home_get_environment",
+        "Read simulated room temperature, humidity and air quality. "
+        "If room is omitted, defaults to living_room.",
+        TOOL_SCHEMA_BEGIN() TOOL_PARAM_STR("room", "Room name")
+            TOOL_SCHEMA_END(),
+        tool_home_get_environment_execute);
 
     build_tools_json_locked();
     syslog(LOG_INFO, "[%s] Tool registry initialized\n", TAG);
