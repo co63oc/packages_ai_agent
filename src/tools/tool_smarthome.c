@@ -44,16 +44,14 @@ typedef struct
     const char *name;     /* canonical room id            */
     const char *label;    /* human-readable display name  */
     bool on;              /* light on/off                 */
-    int brightness;       /* 0-100                        */
-    char color[8];        /* warm|cool|red|green|blue|white */
 } sh_room_t;
 
 static sh_room_t g_rooms[SH_MAX_ROOMS] = {
-    {"living_room", "Living Room", true, 80, "warm"},
-    {"bedroom",     "Bedroom",      true, 60, "warm"},
-    {"kitchen",     "Kitchen",      true, 90, "cool"},
-    {"bathroom",    "Bathroom",     true, 70, "white"},
-    {"study",       "Study",        true, 75, "cool"},
+    {"living_room", "Living Room", true},
+    {"bedroom",     "Bedroom",      true},
+    {"kitchen",     "Kitchen",      true},
+    {"bathroom",    "Bathroom",     true},
+    {"study",       "Study",        true},
 };
 
 static pthread_mutex_t g_rooms_mtx = PTHREAD_MUTEX_INITIALIZER;
@@ -90,8 +88,6 @@ static void sh_save_state_locked(void)
         cJSON *item = cJSON_CreateObject();
         cJSON_AddStringToObject(item, "name", g_rooms[i].name);
         cJSON_AddBoolToObject(item, "on", g_rooms[i].on);
-        cJSON_AddNumberToObject(item, "brightness", g_rooms[i].brightness);
-        cJSON_AddStringToObject(item, "color", g_rooms[i].color);
         cJSON_AddItemToArray(arr, item);
     }
 
@@ -157,21 +153,6 @@ static void sh_load_state_locked(void)
 
         cJSON *j_on = cJSON_GetObjectItem(item, "on");
         if (j_on) room->on = cJSON_IsTrue(j_on);
-
-        cJSON *j_bright = cJSON_GetObjectItem(item, "brightness");
-        if (j_bright && cJSON_IsNumber(j_bright)) {
-            int b = (int)j_bright->valuedouble;
-            if (b < 0) b = 0;
-            if (b > 100) b = 100;
-            room->brightness = b;
-        }
-
-        cJSON *j_color = cJSON_GetObjectItem(item, "color");
-        if (j_color && cJSON_IsString(j_color)) {
-            strncpy(room->color, j_color->valuestring,
-                    sizeof(room->color) - 1);
-            room->color[sizeof(room->color) - 1] = '\0';
-        }
     }
     cJSON_Delete(arr);
     syslog(LOG_INFO, "[smarthome] state loaded from %s\n",
@@ -271,10 +252,32 @@ static double sh_drift(double base, double amplitude, unsigned int seed)
     return base + (r - 0.5) * 2.0 * amplitude;
 }
 
-/* ── Tool 1: home_light_control ─────────────────────────────────── */
+/* ── Helper: build light status response JSON ───────────────────── */
 
-int tool_home_light_control_execute(const char *input_json,
-                                    char *output, size_t output_size)
+static int sh_build_light_response(const sh_room_t *room, long long timestamp,
+                                   char *output, size_t output_size)
+{
+    cJSON *r = cJSON_CreateObject();
+    cJSON_AddStringToObject(r, "room", room->name);
+    cJSON_AddStringToObject(r, "label", room->label);
+    cJSON_AddStringToObject(r, "on", room->on ? "1" : "0");
+    cJSON_AddNumberToObject(r, "timestamp", (double)timestamp);
+
+    char *s = cJSON_PrintUnformatted(r);
+    cJSON_Delete(r);
+    if (s)
+        {
+            strncpy(output, s, output_size - 1);
+            output[output_size - 1] = '\0';
+            free(s);
+        }
+    return OK;
+}
+
+/* ── Tool 1a: home_light_switch (on / off / status) ─────────────── */
+
+int tool_home_light_switch_execute(const char *input_json,
+                                   char *output, size_t output_size)
 {
     cJSON *root = cJSON_Parse(input_json);
     if (!root)
@@ -286,13 +289,18 @@ int tool_home_light_control_execute(const char *input_json,
 
     cJSON *j_room   = cJSON_GetObjectItem(root, "room");
     cJSON *j_action = cJSON_GetObjectItem(root, "action");
-    cJSON *j_bright = cJSON_GetObjectItem(root, "brightness");
-    cJSON *j_color  = cJSON_GetObjectItem(root, "color");
+    cJSON *j_ts     = cJSON_GetObjectItem(root, "timestamp");
 
     const char *room_name = (j_room && cJSON_IsString(j_room))
                             ? j_room->valuestring : NULL;
 
-    /* Default to the first room when omitted, so "turn on the light" works. */
+    /* Parse timestamp (optional, defaults to current time). */
+    long long timestamp = 0;
+    if (j_ts && cJSON_IsNumber(j_ts))
+        timestamp = (long long)j_ts->valuedouble;
+    else
+        timestamp = (long long)time(NULL);
+
     sh_room_t *room = room_name ? sh_find_room(room_name) : &g_rooms[0];
     if (!room)
         {
@@ -307,7 +315,7 @@ int tool_home_light_control_execute(const char *input_json,
     const char *action_raw = (j_action && cJSON_IsString(j_action))
                              ? j_action->valuestring : "status";
 
-    /* Normalise action to lowercase for case-insensitive matching. */
+    /* Normalise action to lowercase. */
     char action[16];
     size_t ai = 0;
     for (const char *s = action_raw; *s && ai + 1 < sizeof(action); s++) {
@@ -317,25 +325,18 @@ int tool_home_light_control_execute(const char *input_json,
     }
     action[ai] = '\0';
 
-    g_sh_loaded = false;
-    sh_load_state_locked();
+    pthread_mutex_lock(&g_rooms_mtx);
+
+    /* Reload from disk on every "on" to pick up external changes. */
+    if (strcmp(action, "on") == 0)
+        {
+            g_sh_loaded = false;
+            sh_load_state_locked();
+        }
 
     if (strcmp(action, "on") == 0)
         {
             room->on = true;
-            if (j_bright && cJSON_IsNumber(j_bright))
-                {
-                    int b = (int)j_bright->valuedouble;
-                    if (b < 0) b = 0;
-                    if (b > 100) b = 100;
-                    room->brightness = b;
-                }
-            if (j_color && cJSON_IsString(j_color))
-                {
-                    strncpy(room->color, j_color->valuestring,
-                            sizeof(room->color) - 1);
-                    room->color[sizeof(room->color) - 1] = '\0';
-                }
         }
     else if (strcmp(action, "off") == 0)
         {
@@ -343,6 +344,7 @@ int tool_home_light_control_execute(const char *input_json,
         }
     else if (strcmp(action, "status") != 0)
         {
+            pthread_mutex_unlock(&g_rooms_mtx);
             cJSON_Delete(root);
             snprintf(output, output_size,
                      "{\"error\":\"unknown action '%s'. "
@@ -350,39 +352,18 @@ int tool_home_light_control_execute(const char *input_json,
             return ERROR;
         }
 
-    /* Snapshot state under lock so we can build the response safely. */
-    const char *out_name   = room->name;
-    const char *out_label  = room->label;
-    bool        out_on     = room->on;
-    int         out_bright = room->on ? room->brightness : 0;
-    char        out_color[8];
-    memcpy(out_color, room->color, sizeof(out_color));
+    /* Save to disk on "off" so the off-state is remembered. */
+    if (strcmp(action, "on") == 0 || strcmp(action, "off") == 0)
+        sh_save_state_locked();
 
-    sh_save_state_locked();
+    int rc = sh_build_light_response(room, timestamp, output, output_size);
 
+    pthread_mutex_unlock(&g_rooms_mtx);
     cJSON_Delete(root);
 
-    /* Build response JSON describing the resulting state. */
-    cJSON *r = cJSON_CreateObject();
-    cJSON_AddStringToObject(r, "room", out_name);
-    cJSON_AddStringToObject(r, "label", out_label);
-    cJSON_AddStringToObject(r, "on", out_on ? "1" : "0");
-    cJSON_AddNumberToObject(r, "brightness", out_bright);
-    cJSON_AddStringToObject(r, "color", out_color);
-
-    char *s = cJSON_PrintUnformatted(r);
-    cJSON_Delete(r);
-
-    if (s)
-        {
-            strncpy(output, s, output_size - 1);
-            output[output_size - 1] = '\0';
-            free(s);
-        }
-
-    syslog(LOG_INFO, "[smarthome] light %s -> on=%d bright=%d color=%s\n",
-           out_name, out_on, out_bright, out_color);
-    return OK;
+    syslog(LOG_INFO, "[smarthome] switch %s -> on=%d ts=%lld\n",
+           room->name, room->on, timestamp);
+    return rc;
 }
 
 /* ── Tool 2: home_get_environment ────────────────────────────────── */
@@ -423,12 +404,15 @@ int tool_home_get_environment_execute(const char *input_json,
     double humid  = sh_drift(env->base_humid, 2.5, seed ^ 0x55aa55aa);
     int air_quality = (int)sh_drift(420.0, 40.0, seed ^ 0xaa55aa55);
 
+    long long now = (long long)time(NULL);
+
     cJSON *r = cJSON_CreateObject();
     cJSON_AddStringToObject(r, "room", env->name);
     cJSON_AddNumberToObject(r, "temperature", temp);
     cJSON_AddNumberToObject(r, "humidity", humid);
     cJSON_AddNumberToObject(r, "air_quality_ppm", air_quality);
     cJSON_AddStringToObject(r, "unit", "celsius");
+    cJSON_AddNumberToObject(r, "timestamp", (double)now);
 
     /* Provide a short human-readable hint the agent can relay. */
     char hint[64];

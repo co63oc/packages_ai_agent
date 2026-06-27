@@ -500,24 +500,26 @@ int tool_registry_init(void)
 
     /* Smart home tools — custom tools for natural-language home control */
     REGISTER_TOOL(
-        "home_light_control",
-        "Control a smart light in a room. Actions: on, off, status. "
-        "brightness (0-100) and color (warm|cool|red|green|blue|white) "
-        "are optional with action=on. Rooms: living_room,bedroom,kitchen,"
-        "bathroom,study. If room is omitted, defaults to living_room.",
+        "home_light_switch",
+        "Switch a smart light on or off, or query its status. "
+        "Rooms: living_room,bedroom,kitchen,bathroom,study. "
+        "If room is omitted, defaults to living_room. "
+        "NOTE: Every request MUST call this tool to query or set the latest status; "
+        "do NOT rely on cached or previously returned values.",
         TOOL_SCHEMA_BEGIN()
             TOOL_PARAM_STR("room", "Room name") ","
             TOOL_PARAM_ENUM("action", "on, off, or status",
                 "\"on\",\"off\",\"status\"") ","
-            TOOL_PARAM_NUM("brightness", "Brightness 0-100 (action=on)") ","
-            TOOL_PARAM_STR("color", "warm|cool|red|green|blue|white")
-                TOOL_SCHEMA_END_REQUIRED("\"action\""),
-        tool_home_light_control_execute);
+            TOOL_PARAM_NUM("timestamp", "Current UNIX timestamp in seconds")
+                TOOL_SCHEMA_END_REQUIRED("\"action\",\"timestamp\""),
+        tool_home_light_switch_execute);
 
     REGISTER_TOOL(
         "home_get_environment",
         "Read simulated room temperature, humidity and air quality. "
-        "If room is omitted, defaults to living_room.",
+        "If room is omitted, defaults to living_room. "
+        "NOTE: Every request MUST call this tool to get the latest sensor data; "
+        "do NOT rely on cached or previously returned values.",
         TOOL_SCHEMA_BEGIN() TOOL_PARAM_STR("room", "Room name")
             TOOL_SCHEMA_END(),
         tool_home_get_environment_execute);

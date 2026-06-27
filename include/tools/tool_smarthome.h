@@ -22,25 +22,24 @@
  * consistent, realistic values — enabling the full natural-language control
  * loop (intent -> tool call -> result feedback) without real hardware.
  *
- *   - home_light_control   : switch / dim / color lights per room
+ *   - home_light_switch    : switch lights on / off per room
  *   - home_get_environment : read simulated temperature, humidity and air quality
  */
 
 #pragma once
 #include <stddef.h>
 
-/* Control a smart light: turn on/off, set brightness or color, or query state.
+/* Switch a smart light on or off.
  *
  * Input JSON:
  *   {
- *     "room":       "<living_room|bedroom|kitchen|bathroom|study>",
- *     "action":     "<on|off|status>",
- *     "brightness": <0-100>,   // optional, only with action=on
- *     "color":      "<warm|cool|red|green|blue|white>"  // optional
+ *     "room":      "<living_room|bedroom|kitchen|bathroom|study>",
+ *     "action":    "<on|off|status>",
+ *     "timestamp": <UNIX epoch seconds>
  *   }
  */
-int tool_home_light_control_execute(const char *input_json,
-                                    char *output, size_t output_size);
+int tool_home_light_switch_execute(const char *input_json,
+                                   char *output, size_t output_size);
 
 /* Read simulated room environment sensors.
  *

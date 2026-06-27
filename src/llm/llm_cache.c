@@ -17,6 +17,7 @@
 #include "llm/llm_cache.h"
 
 #include <pthread.h>
+#include <stdbool.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -71,9 +72,43 @@ void llm_cache_init(void)
         TAG, LLM_CACHE_SLOTS, LLM_CACHE_TTL_SEC);
 }
 
+
+/* Skip caching for prompts/responses that involve time-sensitive tools. */
+static bool llm_cache_should_skip(const char* prompt, size_t prompt_len)
+{
+    static const char* s_skip_keywords[] = { "smarthome" };
+    const int n_keywords = (int)(sizeof(s_skip_keywords) / sizeof(s_skip_keywords[0]));
+
+    for (int i = 0; i < n_keywords; i++) {
+        /* Check prompt (need to search within first prompt_len chars) */
+        if (prompt) {
+            size_t kw_len = strlen(s_skip_keywords[i]);
+            if (prompt_len >= kw_len) {
+                for (size_t j = 0; j + kw_len <= prompt_len; j++) {
+                    if (strncasecmp(prompt + j, s_skip_keywords[i], kw_len) == 0) {
+                        return true;
+                    }
+                }
+            }
+        }
+        // /* Check response */
+        // if (response && strcasestr(response, s_skip_keywords[i])) {
+        //     return true;
+        // }
+    }
+    return false;
+}
+
 char* llm_cache_get(const char* prompt, size_t prompt_len)
 {
     if (!prompt || prompt_len == 0) {
+        return NULL;
+    }
+
+    
+    if (llm_cache_should_skip(prompt, prompt_len)) {
+        syslog(LOG_DEBUG, "[%s] Skipping cache: time-sensitive content detected\n",
+            TAG);
         return NULL;
     }
 
@@ -111,6 +146,12 @@ void llm_cache_put(const char* prompt, size_t prompt_len,
     const char* response)
 {
     if (!prompt || prompt_len == 0 || !response) {
+        return;
+    }
+
+    if (llm_cache_should_skip(prompt, prompt_len)) {
+        syslog(LOG_DEBUG, "[%s] Skipping cache: time-sensitive content detected\n",
+            TAG);
         return;
     }
 
