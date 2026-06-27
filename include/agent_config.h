@@ -94,6 +94,8 @@
 #define AGENT_SOUL_FILE AGENT_DATA_DIR "/config/SOUL.md"
 #define AGENT_USER_FILE AGENT_DATA_DIR "/config/USER.md"
 #define AGENT_CONFIG_FILE AGENT_DATA_DIR "/config/config.json"
+#define AGENT_SMARTHOME_DIR AGENT_DATA_DIR "/smarthome"
+#define AGENT_SMARTHOME_FILE AGENT_SMARTHOME_DIR "/lights.json"
 
 /* ── Feishu (Lark) Bot ──────────────────────────────────────── */
 #define AGENT_FEISHU_POLL_STACK (20 * 1024) /* WS client needs more stack \

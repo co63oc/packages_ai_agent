@@ -26,8 +26,11 @@
 
 #include "tools/tool_smarthome.h"
 #include "agent_compat.h"
+#include "agent_config.h"
 
+#include <stdio.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <syslog.h>
 
 #include "cJSON.h"
@@ -46,12 +49,142 @@ typedef struct
 } sh_room_t;
 
 static sh_room_t g_rooms[SH_MAX_ROOMS] = {
-    {"living_room", "Living Room", false, 80, "warm"},
-    {"bedroom",     "Bedroom",      false, 60, "warm"},
-    {"kitchen",     "Kitchen",      false, 90, "cool"},
-    {"bathroom",    "Bathroom",     false, 70, "white"},
-    {"study",       "Study",        false, 75, "cool"},
+    {"living_room", "Living Room", true, 80, "warm"},
+    {"bedroom",     "Bedroom",      true, 60, "warm"},
+    {"kitchen",     "Kitchen",      true, 90, "cool"},
+    {"bathroom",    "Bathroom",     true, 70, "white"},
+    {"study",       "Study",        true, 75, "cool"},
 };
+
+static pthread_mutex_t g_rooms_mtx = PTHREAD_MUTEX_INITIALIZER;
+
+/* Lazy-init flag: set once state has been loaded from disk. */
+static bool g_sh_loaded = false;
+
+/* Forward declarations for functions used by persistence layer. */
+static sh_room_t *sh_find_room(const char *name);
+
+/* ── File persistence ─────────────────────────────────────────────
+ * Save / load room light state to AGENT_SMARTHOME_FILE so that
+ * state survives process restarts. */
+
+static void sh_ensure_dir(void)
+{
+    struct stat st = {0};
+    if (stat(AGENT_SMARTHOME_DIR, &st) == -1) {
+        /* Ensure parent (AGENT_DATA_DIR) exists first. */
+        struct stat pst = {0};
+        if (stat(AGENT_DATA_DIR, &pst) == -1)
+            mkdir(AGENT_DATA_DIR, 0755);
+        mkdir(AGENT_SMARTHOME_DIR, 0755);
+    }
+}
+
+/* Persist current g_rooms state to disk.  Caller must hold g_rooms_mtx. */
+static void sh_save_state_locked(void)
+{
+    sh_ensure_dir();
+
+    cJSON *arr = cJSON_CreateArray();
+    for (int i = 0; i < SH_MAX_ROOMS; i++) {
+        cJSON *item = cJSON_CreateObject();
+        cJSON_AddStringToObject(item, "name", g_rooms[i].name);
+        cJSON_AddBoolToObject(item, "on", g_rooms[i].on);
+        cJSON_AddNumberToObject(item, "brightness", g_rooms[i].brightness);
+        cJSON_AddStringToObject(item, "color", g_rooms[i].color);
+        cJSON_AddItemToArray(arr, item);
+    }
+
+    char *json = cJSON_PrintUnformatted(arr);
+    cJSON_Delete(arr);
+    if (!json) return;
+
+    FILE *f = fopen(AGENT_SMARTHOME_FILE, "w");
+    if (f) {
+        fputs(json, f);
+        fclose(f);
+        syslog(LOG_INFO, "[smarthome] state saved to %s\n",
+               AGENT_SMARTHOME_FILE);
+    } else {
+        syslog(LOG_ERR, "[smarthome] failed to save %s, errno=%d\n",
+               AGENT_SMARTHOME_FILE, errno);
+    }
+    free(json);
+}
+
+/* Load room state from disk into g_rooms.  Non-matching rooms keep defaults.
+ * Caller must hold g_rooms_mtx. */
+static void sh_load_state_locked(void)
+{
+    if (g_sh_loaded) return;
+    g_sh_loaded = true;
+
+    FILE *f = fopen(AGENT_SMARTHOME_FILE, "r");
+    if (!f) {
+        syslog(LOG_INFO, "[smarthome] no saved state at %s, using defaults\n",
+               AGENT_SMARTHOME_FILE);
+        return;
+    }
+
+    /* Read entire file. */
+    fseek(f, 0, SEEK_END);
+    long len = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    if (len <= 0 || len > 64 * 1024) {
+        fclose(f);
+        return;
+    }
+    char *buf = malloc((size_t)len + 1);
+    if (!buf) { fclose(f); return; }
+    size_t n = fread(buf, 1, (size_t)len, f);
+    buf[n] = '\0';
+    fclose(f);
+
+    cJSON *arr = cJSON_Parse(buf);
+    free(buf);
+    if (!arr || !cJSON_IsArray(arr)) {
+        if (arr) cJSON_Delete(arr);
+        return;
+    }
+
+    cJSON *item;
+    cJSON_ArrayForEach(item, arr)
+    {
+        cJSON *j_name = cJSON_GetObjectItem(item, "name");
+        if (!j_name || !cJSON_IsString(j_name)) continue;
+        sh_room_t *room = sh_find_room(j_name->valuestring);
+        if (!room) continue;
+
+        cJSON *j_on = cJSON_GetObjectItem(item, "on");
+        if (j_on) room->on = cJSON_IsTrue(j_on);
+
+        cJSON *j_bright = cJSON_GetObjectItem(item, "brightness");
+        if (j_bright && cJSON_IsNumber(j_bright)) {
+            int b = (int)j_bright->valuedouble;
+            if (b < 0) b = 0;
+            if (b > 100) b = 100;
+            room->brightness = b;
+        }
+
+        cJSON *j_color = cJSON_GetObjectItem(item, "color");
+        if (j_color && cJSON_IsString(j_color)) {
+            strncpy(room->color, j_color->valuestring,
+                    sizeof(room->color) - 1);
+            room->color[sizeof(room->color) - 1] = '\0';
+        }
+    }
+    cJSON_Delete(arr);
+    syslog(LOG_INFO, "[smarthome] state loaded from %s\n",
+           AGENT_SMARTHOME_FILE);
+}
+
+static void sh_ensure_loaded(void)
+{
+    if (g_sh_loaded) return;
+    pthread_mutex_lock(&g_rooms_mtx);
+    sh_load_state_locked();
+    pthread_mutex_unlock(&g_rooms_mtx);
+}
 
 /* Default environment baseline per room (temperature C, humidity %). */
 typedef struct
@@ -69,25 +202,56 @@ static const sh_env_t g_env[SH_MAX_ROOMS] = {
     {"study",        23.5, 45.0},
 };
 
+/* Normalise a room name for case-insensitive, punctuation-agnostic match.
+ * Strips whitespace, lowercases, and converts spaces to underscores so that
+ * "Living Room"  ==  "living_room"  ==  "LIVINGROOM"  ==  "living room". */
+static void sh_normalise_name(const char *in, char *out, size_t out_size)
+{
+    if (!in || !out || out_size == 0) return;
+    size_t w = 0;
+    for (const char *s = in; *s && w + 1 < out_size; s++) {
+        char c = *s;
+        if (c == ' ' || c == '_' || c == '-' || c == '.') continue;
+        if (c >= 'A' && c <= 'Z') c = (char)(c + 32);
+        out[w++] = c;
+    }
+    out[w] = '\0';
+}
+
 static sh_room_t *sh_find_room(const char *name)
 {
     if (!name) return NULL;
-    for (int i = 0; i < SH_MAX_ROOMS; i++)
-        {
-            if (strcmp(g_rooms[i].name, name) == 0)
-                return &g_rooms[i];
-        }
+
+    char needle[32];
+    sh_normalise_name(name, needle, sizeof(needle));
+
+    for (int i = 0; i < SH_MAX_ROOMS; i++) {
+        char canon[32];
+        /* Match against the canonical id first (fast path). */
+        sh_normalise_name(g_rooms[i].name, canon, sizeof(canon));
+        if (strcmp(canon, needle) == 0)
+            return &g_rooms[i];
+        /* Also try the human-readable label. */
+        sh_normalise_name(g_rooms[i].label, canon, sizeof(canon));
+        if (strcmp(canon, needle) == 0)
+            return &g_rooms[i];
+    }
     return NULL;
 }
 
 static const sh_env_t *sh_find_env(const char *name)
 {
     if (!name) return NULL;
-    for (int i = 0; i < SH_MAX_ROOMS; i++)
-        {
-            if (strcmp(g_env[i].name, name) == 0)
-                return &g_env[i];
-        }
+
+    char needle[32];
+    sh_normalise_name(name, needle, sizeof(needle));
+
+    for (int i = 0; i < SH_MAX_ROOMS; i++) {
+        char canon[32];
+        sh_normalise_name(g_env[i].name, canon, sizeof(canon));
+        if (strcmp(canon, needle) == 0)
+            return &g_env[i];
+    }
     return NULL;
 }
 
@@ -140,8 +304,21 @@ int tool_home_light_control_execute(const char *input_json,
             return ERROR;
         }
 
-    const char *action = (j_action && cJSON_IsString(j_action))
-                         ? j_action->valuestring : "status";
+    const char *action_raw = (j_action && cJSON_IsString(j_action))
+                             ? j_action->valuestring : "status";
+
+    /* Normalise action to lowercase for case-insensitive matching. */
+    char action[16];
+    size_t ai = 0;
+    for (const char *s = action_raw; *s && ai + 1 < sizeof(action); s++) {
+        char c = *s;
+        if (c >= 'A' && c <= 'Z') c = (char)(c + 32);
+        action[ai++] = c;
+    }
+    action[ai] = '\0';
+
+    g_sh_loaded = false;
+    sh_load_state_locked();
 
     if (strcmp(action, "on") == 0)
         {
@@ -169,19 +346,29 @@ int tool_home_light_control_execute(const char *input_json,
             cJSON_Delete(root);
             snprintf(output, output_size,
                      "{\"error\":\"unknown action '%s'. "
-                     "Valid: on, off, status\"}", action);
+                     "Valid: on, off, status\"}", action_raw);
             return ERROR;
         }
+
+    /* Snapshot state under lock so we can build the response safely. */
+    const char *out_name   = room->name;
+    const char *out_label  = room->label;
+    bool        out_on     = room->on;
+    int         out_bright = room->on ? room->brightness : 0;
+    char        out_color[8];
+    memcpy(out_color, room->color, sizeof(out_color));
+
+    sh_save_state_locked();
 
     cJSON_Delete(root);
 
     /* Build response JSON describing the resulting state. */
     cJSON *r = cJSON_CreateObject();
-    cJSON_AddStringToObject(r, "room", room->name);
-    cJSON_AddStringToObject(r, "label", room->label);
-    cJSON_AddBoolToObject(r, "on", room->on);
-    cJSON_AddNumberToObject(r, "brightness", room->on ? room->brightness : 0);
-    cJSON_AddStringToObject(r, "color", room->color);
+    cJSON_AddStringToObject(r, "room", out_name);
+    cJSON_AddStringToObject(r, "label", out_label);
+    cJSON_AddStringToObject(r, "on", out_on ? "1" : "0");
+    cJSON_AddNumberToObject(r, "brightness", out_bright);
+    cJSON_AddStringToObject(r, "color", out_color);
 
     char *s = cJSON_PrintUnformatted(r);
     cJSON_Delete(r);
@@ -194,7 +381,7 @@ int tool_home_light_control_execute(const char *input_json,
         }
 
     syslog(LOG_INFO, "[smarthome] light %s -> on=%d bright=%d color=%s\n",
-           room->name, room->on, room->brightness, room->color);
+           out_name, out_on, out_bright, out_color);
     return OK;
 }
 
@@ -227,6 +414,8 @@ int tool_home_get_environment_execute(const char *input_json,
         }
 
     cJSON_Delete(root);
+
+    sh_ensure_loaded();  /* lazy-load from disk on first access */
 
     /* Simulate slow sensor drift so values look alive but not noisy. */
     unsigned int seed = (unsigned int)time(NULL) + (unsigned int)env->base_temp;
